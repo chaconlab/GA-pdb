@@ -1185,14 +1185,24 @@ inline SideChains decode_sidechains(const std::uint8_t* data, std::size_t size,
             }
         }
 
-        // A torsion was written only when its atom is present, so the decoder
-        // must decide the same way before reading.
+        // A torsion was written only when its atom AND the atom's three
+        // references (parent, grandparent, great-grandparent) are present
+        // (measure_chi), so the decoder must decide the same way before
+        // reading. Testing the atom alone desynchronised the stream for a
+        // residue with a missing intermediate atom (e.g. LEU without CG but
+        // with CD1 / CD2), and every later residue then decoded garbage.
+        auto present_ref = [&](int code) {
+            return code >= 0 ? want[code] != 0 : code != kRefNone;
+        };
         double chsc[kMaxChi][2];
         for (int k = 0; k < kMaxChi; ++k) { chsc[k][0] = 0.0; chsc[k][1] = 1.0; }
         for (int k = 0; k < rt.n_chi; ++k) {
             bool needed = false;
             for (std::size_t i = 0; i < rt.n_atoms; ++i)
-                if (rt.atoms[i].chi == k && want[i]) needed = true;
+                if (rt.atoms[i].chi == k && want[i] &&
+                    present_ref(lk->ref[i][0]) && present_ref(lk->ref[i][1]) &&
+                    present_ref(lk->ref[i][2]))
+                    needed = true;
             if (!needed) continue;
             auto& m = chi_model[k < kMaxChi ? k : kMaxChi - 1];
             const unsigned pfx =

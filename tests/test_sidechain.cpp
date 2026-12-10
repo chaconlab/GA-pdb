@@ -136,6 +136,66 @@ int main() {
         check(worst < 0.02, "atoms reconstruct within quantisation", buf);
     }
 
+    // A missing INTERMEDIATE atom (LEU without CG but with CD1 / CD2): the
+    // encoder writes no torsion for atoms whose references are missing, so
+    // the decoder must skip the same ones or the stream desynchronises and
+    // every later residue decodes garbage.
+    std::puts("\n== missing intermediate atoms ==");
+    {
+        const std::size_t nres = 120;
+        std::vector<double> bb(3 * nres * 3);
+        for (auto& v : bb) v = pos(g);
+        SideChains sc;
+        sc.resize(nres);
+        std::vector<std::uint8_t> holed(nres, 0);
+        for (std::size_t r = 0; r < nres; ++r) {
+            const std::size_t ti = (r * 7 + 3) % kScTableSize;
+            sc.type[r] = int(ti);
+            const ScResidue& rt = kScTable[ti];
+            double chi[kMaxChi];
+            for (int k = 0; k < kMaxChi; ++k) chi[k] = ud(g);
+            std::uint8_t want[kMaxSideAtoms];
+            for (std::size_t i = 0; i < kMaxSideAtoms; ++i)
+                want[i] = i < rt.n_atoms ? 1 : 0;
+            build_sidechain(rt, &bb[9 * r], &bb[9 * r + 3], &bb[9 * r + 6], 0.0,
+                            chi, want, &sc.xyz[r * kMaxSideAtoms * 3],
+                            &sc.present[r * kMaxSideAtoms]);
+            // drop the second side-chain atom (the gamma: CG, OG1, ...) but
+            // keep the atoms built on it
+            if (r % 3 == 1 && rt.n_atoms >= 3) {
+                sc.present[r * kMaxSideAtoms + 1] = 0;
+                holed[r] = 1;
+            }
+        }
+        const auto* leu = sc_lookup("LEU");
+        std::size_t n_holed_leu = 0;
+        for (std::size_t r = 0; r < nres; ++r)
+            if (holed[r] && &kScTable[sc.type[r]] == leu) ++n_holed_leu;
+        bool threw = false, mask_ok = true;
+        double worst = 0;
+        try {
+            auto blob = encode_sidechains(bb.data(), sc, 12, nullptr, 10, 9);
+            auto out = decode_sidechains(blob.data(), blob.size(), bb.data());
+            for (std::size_t r = 0; r < nres; ++r)
+                for (std::size_t i = 0; i < kMaxSideAtoms; ++i) {
+                    const std::size_t j = r * kMaxSideAtoms + i;
+                    if (out.present[j] != sc.present[j]) mask_ok = false;
+                    if (!sc.present[j] || holed[r]) continue;
+                    double d = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        const double e = sc.xyz[3 * j + k] - out.xyz[3 * j + k];
+                        d += e * e;
+                    }
+                    worst = std::max(worst, std::sqrt(d));
+                }
+        } catch (...) { threw = true; }
+        std::snprintf(buf, sizeof buf, "%zu holed residues (%zu LEU), max deviation %.4f A%s",
+                      std::size_t(std::count(holed.begin(), holed.end(), 1)), n_holed_leu,
+                      worst, threw ? ", decode threw" : "");
+        check(!threw && mask_ok && n_holed_leu > 0 && worst < 0.02,
+              "complete residues after a missing intermediate atom", buf);
+    }
+
     std::puts("\n== exact mode ==");
     {
         const std::size_t nres = 80;
