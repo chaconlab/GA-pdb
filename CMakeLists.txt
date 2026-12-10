@@ -80,6 +80,22 @@ if(GAPDB_ENABLE_CUDA)
   add_library(gapdb_cuda STATIC src/backbone_cuda.cu)
   target_link_libraries(gapdb_cuda PUBLIC gapdb::core)
   set_target_properties(gapdb_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+  # Whole-blob GPU decoder (src/decode_cuda.cu, include it from one .cu file).
+  # It is bit-exact with gapdb::decode only without FMA contraction, on the
+  # device and the host: anything that includes it must compile with these
+  # flags, which linking gapdb::cuda_decode adds.
+  add_library(gapdb_cuda_decode INTERFACE)
+  add_library(gapdb::cuda_decode ALIAS gapdb_cuda_decode)
+  target_link_libraries(gapdb_cuda_decode INTERFACE gapdb::core)
+  target_compile_options(gapdb_cuda_decode INTERFACE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false -Xcompiler=-ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+  find_package(OpenMP QUIET)
+  if(OpenMP_CXX_FOUND)
+    target_compile_options(gapdb_cuda_decode INTERFACE
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+    target_link_libraries(gapdb_cuda_decode INTERFACE OpenMP::OpenMP_CXX)
+  endif()
   # The end-to-end device check. Only buildable where nvcc exists, and it
   # skips itself at runtime if no GPU is visible, so a toolkit-only machine
   # still configures.
@@ -90,6 +106,11 @@ if(GAPDB_ENABLE_CUDA)
                                ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME test_cuda_device COMMAND test_cuda_device)
     set_tests_properties(test_cuda_device PROPERTIES
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_executable(test_cuda_decode tests/test_cuda_decode.cu)
+    target_link_libraries(test_cuda_decode PRIVATE gapdb::cuda_decode)
+    add_test(NAME test_cuda_decode COMMAND test_cuda_decode)
+    set_tests_properties(test_cuda_decode PROPERTIES
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   message(STATUS "gapdb: CUDA backend enabled")
@@ -128,6 +149,9 @@ if(GAPDB_USE_GEMMI)
   target_compile_definitions(gapdb_io INTERFACE GAPDB_HAVE_GEMMI=1)
   if(TARGET test_cuda_device)
     target_link_libraries(test_cuda_device PRIVATE gapdb::io)
+  endif()
+  if(TARGET test_cuda_decode)
+    target_link_libraries(test_cuda_decode PRIVATE gapdb::io)
   endif()
   message(STATUS "gapdb: gemmi C++ I/O enabled (gapdb::io)")
 endif()

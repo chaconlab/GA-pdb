@@ -197,6 +197,34 @@ Refinement stage only, RTX 5090 vs 24-core i9-14900KF (including host packing an
 
 Best suited for database-scale batches (~10k+ residues), reaching ~22 Mres/s (**7.7×** the 24-core CPU) at 962k residues; callers that build jobs in the compact wire format (`sc_prepare_dev_job` into `ws.stage()`, then `ws.run_staged()`) skip host packing and reach ~26 Mres/s (`./build/bench_sc_cuda <dir>`).
 
+#### GPU backbone decoding (`src/decode_cuda.cu`)
+
+The whole of `gapdb::decode` on the GPU, one thread per blob: header, block
+table, range-coded angles, delta/absolute/terminal anchors, bidirectional blend
+and the exact-mode residual. Built for decoding a database of backbone blobs
+straight into device memory:
+
+```cpp
+#include "src/decode_cuda.cu"   // compile with nvcc; link gapdb::cuda_decode for the flags
+
+// blobs concatenated in `raw`; entry g = raw[rec_off[g], rec_off[g] + rec_len[g])
+int bad = gapdb::cuda::decode_backbones(gapdb::cuda::kDecodeBackbone, m, ids, raw, rec_off, rec_len,
+                                        /*use_keep=*/0, nullptr, nullptr, out_off, d_rows /* float[*, 3, 3] */);
+```
+
+Layouts: `kDecodeCA` (`[*, 3]` float), `kDecodeBackbone` (`[*, 3, 3]` N, CA, C
+float), `kDecodeBackboneMean` (`[*, 4, 3]`, plus the chain's mean atom), and
+`decode_backbones_f64` (`[*, 3, 3]` double). An optional per-entry keep list
+writes only selected residues. It is **bit-exact** with the CPU decoder when
+compiled without FMA contraction (`nvcc --fmad=false`, host
+`-ffp-contract=off`; the `gapdb::cuda_decode` CMake target adds both):
+`tests/test_cuda_decode.cu` compares every double against `gapdb::decode`
+over the corpus and codec options, and fails with FMA on. Blobs the kernel
+does not take (blocks over 32 residues, angle widths other than the batch's)
+are decoded on the host and copied into place. Staging buffers (~2 GiB device
+memory by default, `GAPDB_DECODE_*_CAP` to change) persist between calls until
+`decode_release()`.
+
 ---
 
 ## 2. Cost maps
@@ -261,10 +289,10 @@ taskset -c 2 ./build/bench_datasets data/pdb_continuous100 data/pdb_broken50   #
 python3 bench/compare_foldcomp.py                                              # needs `pip install foldcomp`
 ```
 
-Twelve `ctest` entries on CPU (thirteen with CUDA enabled) plus the `pytest`
+Twelve `ctest` entries on CPU (fourteen with CUDA enabled) plus the `pytest`
 suite cover the spinor algebra, IC round trips, forward/backward and full-chain
 bidirectional builds, SIMD block and batched kernels, CUDA device/host-shim/PTX
-checks (`cuda_ptx` generates PTX with clang's NVPTX backend, or with `nvcc`
+checks, the GPU whole-blob decoder against `gapdb::decode` bit for bit (`cuda_ptx` generates PTX with clang's NVPTX backend, or with `nvcc`
 when that is all there is), C++ `gemmi` I/O (PDB, `.cif.gz`, AFDB read/write), second-pass dihedral
 and side-chain optimisation, the compression test case (lossy, exact, chain
 breaks, entropy coding, threading, side chains, B-factors), and cost maps.
