@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+#
+# The device code is checked on every ordinary build: tests/compile_cuda_ptx.sh
+# generates PTX and test_cuda_kernel runs the same source as host code. What
+# neither can reach is the runtime -- allocation, transfer, launch, divergence.
+#
+# This job closes that gap wherever an NVIDIA runner exists. It lives here
+# rather than under .github/workflows because the token used to push this
+# repository has no `workflow` scope; copy it into place to enable it:
+#
+#     mkdir -p .github/workflows && cp ci/cuda-gpu.yml .github/workflows/
+#
+# It is workflow_dispatch rather than part of the default CI because
+# GitHub-hosted runners have no GPU. Point `runs-on` at a self-hosted runner
+# that does, and the comparison against the host reconstruction becomes a real
+# end-to-end check.
+name: cuda-gpu
+
+on:
+  workflow_dispatch:
+
+jobs:
+  gpu:
+    # Needs a self-hosted runner with an NVIDIA GPU and the CUDA toolkit.
+    runs-on: [self-hosted, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show the device
+        run: nvidia-smi
+      - name: Configure with CUDA
+        run: cmake -B build -DGAPDB_ENABLE_CUDA=ON -DGAPDB_USE_GEMMI=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Run the full suite
+        run: ctest --test-dir build --output-on-failure

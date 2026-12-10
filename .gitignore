@@ -1,0 +1,11 @@
+build/
+_skbuild/
+dist/
+*.egg-info/
+__pycache__/
+*.so
+*.pyc
+.venv/
+.DS_Store
+compile_commands.json
+.cache/
