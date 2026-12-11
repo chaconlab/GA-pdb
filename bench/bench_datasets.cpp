@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -60,6 +61,14 @@ static double infer_grid_cpp(const std::vector<double>& xyz) {
     return 1e-3;
 }
 
+// Exact rows: on the grid is not enough, the decoded doubles must be the
+// input's own (bitwise, so -0.0 against +0.0 counts).
+static const char* exact_tag(bool exact, std::size_t off_grid, std::size_t not_bits) {
+    if (!exact) return "";
+    if (off_grid) return " [OFF-GRID!]";
+    return not_bits ? " [NOT BIT-IDENTICAL!]" : " [bit-identical]";
+}
+
 static void run_mode(const std::vector<Structure>& corpus, const char* label,
                      unsigned stride, bool opt_dih, bool opt_sc, bool exact,
                      unsigned t_bits = 11, unsigned v_bits = 10,
@@ -67,7 +76,7 @@ static void run_mode(const std::vector<Structure>& corpus, const char* label,
                      bool bb_only = false) {
     std::size_t n_res = 0, bb_bytes = 0, sc_bytes = 0, bf_bytes = 0;
     double bb_s2 = 0.0, sc_s2 = 0.0, bb_worst = 0.0, sc_worst = 0.0;
-    std::size_t bb_cnt = 0, sc_cnt = 0, off_grid = 0;
+    std::size_t bb_cnt = 0, sc_cnt = 0, off_grid = 0, not_bits = 0;
     double t_comp = 0.0, t_decomp = 0.0;
 
     // Phase C (compress) and phase D (decompress) run over the whole corpus.
@@ -151,6 +160,7 @@ static void run_mode(const std::vector<Structure>& corpus, const char* label,
                 d2 += d * d;
                 if (exact && std::llround(a * g_inv) != std::llround(b * g_inv))
                     ++off_grid;
+                if (exact && std::memcmp(&a, &b, sizeof a) != 0) ++not_bits;
             }
             bb_s2 += d2;
             bb_worst = std::max(bb_worst, std::sqrt(d2));
@@ -168,6 +178,7 @@ static void run_mode(const std::vector<Structure>& corpus, const char* label,
                     d2 += d * d;
                     if (exact && std::llround(a * g_inv) != std::llround(b * g_inv))
                         ++off_grid;
+                    if (exact && std::memcmp(&a, &b, sizeof a) != 0) ++not_bits;
                 }
                 sc_s2 += d2;
                 sc_worst = std::max(sc_worst, std::sqrt(d2));
@@ -189,7 +200,65 @@ static void run_mode(const std::vector<Structure>& corpus, const char* label,
         label, tot_b, bb_b, sc_b, bf_b, bb_rmsd, bb_worst, sc_rmsd, sc_worst,
         all_rmsd, all_worst, double(n_res) / 1000.0 / t_comp,
         double(n_res) / 1000.0 / t_decomp,
-        exact ? (off_grid == 0 ? " [0 off-grid]" : " [OFF-GRID!]") : "");
+        exact_tag(exact, off_grid, not_bits));
+}
+
+// C-alpha traces (encode_ca): the CA of every residue, nothing else. RMSD is
+// over CA atoms.
+static void run_mode_ca(const std::vector<Structure>& corpus, const char* label,
+                        CodecParams base, bool opt, bool exact) {
+    std::size_t n_res = 0, bytes = 0, cnt = 0, off_grid = 0, not_bits = 0;
+    double s2 = 0.0, worst = 0.0;
+    std::vector<std::vector<double>> ca(corpus.size()), dec(corpus.size());
+    std::vector<std::vector<std::uint8_t>> blob(corpus.size());
+    std::vector<double> grid(corpus.size(), base.abs_quantum);
+    for (std::size_t si = 0; si < corpus.size(); ++si) {
+        const auto& st = corpus[si];
+        ca[si].resize(3 * st.n_res());
+        for (std::size_t r = 0; r < st.n_res(); ++r)
+            for (int c = 0; c < 3; ++c)
+                ca[si][3 * r + c] = st.backbone[3 * (3 * r + 1) + c];
+        if (exact) grid[si] = infer_grid_cpp(ca[si]);
+    }
+    using clk = std::chrono::steady_clock;
+    const auto tc0 = clk::now();
+    parallel_for(corpus.size(), g_jobs, [&](std::size_t si) {
+        CodecParams prm = base;
+        prm.optimize_dihedrals = opt;
+        prm.exact = exact;
+        prm.abs_quantum = grid[si];
+        blob[si] = encode_ca(ca[si].data(), ca[si].size() / 3, prm);
+    });
+    const double t_comp = std::chrono::duration<double>(clk::now() - tc0).count();
+    const auto td0 = clk::now();
+    parallel_for(corpus.size(), g_jobs, [&](std::size_t si) {
+        dec[si] = decode(blob[si].data(), blob[si].size());
+    });
+    const double t_decomp = std::chrono::duration<double>(clk::now() - td0).count();
+
+    for (std::size_t si = 0; si < corpus.size(); ++si) {
+        n_res += ca[si].size() / 3;
+        bytes += blob[si].size();
+        const double g_inv = 1.0 / grid[si];
+        for (std::size_t i = 0; i < ca[si].size() / 3; ++i) {
+            double d2 = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                const double a = ca[si][3 * i + c], b = dec[si][3 * i + c];
+                d2 += (a - b) * (a - b);
+                if (exact && std::llround(a * g_inv) != std::llround(b * g_inv))
+                    ++off_grid;
+                if (exact && std::memcmp(&a, &b, sizeof a) != 0) ++not_bits;
+            }
+            s2 += d2;
+            worst = std::max(worst, std::sqrt(d2));
+            ++cnt;
+        }
+    }
+    std::printf(
+        "  %-28s | %5.2f B/res (CA only) | CA %.4f (max %.3f) A | comp %5.1f decomp %5.1f kres/s%s\n",
+        label, double(bytes) / double(n_res), std::sqrt(s2 / double(cnt)), worst,
+        double(n_res) / 1000.0 / t_comp, double(n_res) / 1000.0 / t_decomp,
+        exact_tag(exact, off_grid, not_bits));
 }
 
 static void bench_dir(const char* dir) {
@@ -237,6 +306,16 @@ static void bench_dir(const char* dir) {
     run_mode(corpus, "GA-pdb exact (s=10, bb+sc)",   10, true,  true,  true);
     run_mode(corpus, "GA-pdb compact bb only (s=10)",     10, false, false, false, 11, 10, 9, 6, true);
     run_mode(corpus, "GA-pdb compact bb only opt (s=10)", 10, true,  false, false, 11, 10, 9, 6, true);
+
+    CodecParams ca10 = ca_params();  // stride 10 at the stride-30 bit widths
+    ca10.delta_stride = 10;
+    run_mode_ca(corpus, "GA-pdb CA (s=10)",              ca10, false, false);
+    run_mode_ca(corpus, "GA-pdb CA opt (s=10)",          ca10, true,  false);
+    run_mode_ca(corpus, "GA-pdb CA (s=30)",              ca_params(), false, false);
+    run_mode_ca(corpus, "GA-pdb CA opt (s=30)",          ca_params(), true,  false);
+    run_mode_ca(corpus, "GA-pdb CA compact (s=30)",      ca_compact_params(), false, false);
+    run_mode_ca(corpus, "GA-pdb CA compact opt (s=30)",  ca_compact_params(), true,  false);
+    run_mode_ca(corpus, "GA-pdb CA exact (s=30)",        ca_compact_params(), true,  true);
 }
 
 int main(int argc, char** argv) {

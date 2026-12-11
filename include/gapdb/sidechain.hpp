@@ -977,6 +977,16 @@ inline std::vector<std::uint8_t> encode_sidechains(const double* bb,
             worst_res = std::max<std::int64_t>(worst_res, std::llabs(Q.res[i]));
         }
     }
+    // Exact mode must hand back the input's own doubles. A file's "-0.000"
+    // parses as -0.0, which the grid residual rebuilds as +0.0, so such
+    // coordinates of present atoms are listed after the residuals (bit 2 of
+    // the exact byte says the list is there; without one the blob is as before).
+    std::vector<std::uint32_t> neg_zero;
+    if (exact)
+        for (std::size_t j = 0; j < sc.xyz.size(); ++j)
+            if (sc.present[j / 3] && sc.xyz[j] == 0.0 && std::signbit(sc.xyz[j]))
+                neg_zero.push_back(std::uint32_t(j));
+    if (!neg_zero.empty()) out[3] |= 2;
     // Exact mode: write the grid residuals after all residues.
     if (exact) {
         AdaptiveModel<1u << kPrefixBits> res_model;
@@ -995,6 +1005,14 @@ inline std::vector<std::uint8_t> encode_sidechains(const double* bb,
             enc.encode(cc, ff, res_model.total());
             res_model.update(pfx < (1u << kPrefixBits) ? pfx : (1u << kPrefixBits) - 1);
             if (suf) enc.encode(std::uint32_t(z & ((1u << suf) - 1)), 1, 1u << suf);
+        }
+        if (!neg_zero.empty()) {  // count, then indices: 32 bits as two raw halves
+            auto put32 = [&](std::uint32_t v) {
+                enc.encode(v & 0xffffu, 1, 1u << 16);
+                enc.encode(v >> 16, 1, 1u << 16);
+            };
+            put32(std::uint32_t(neg_zero.size()));
+            for (std::uint32_t j : neg_zero) put32(j);
         }
     }
 
@@ -1079,6 +1097,7 @@ inline SideChains decode_sidechains(const std::uint8_t* data, std::size_t size,
     const unsigned angle_bits = data[1];
     const unsigned bond_bits = data[2];
     const bool exact = data[3] != 0;
+    const bool neg_zero = (data[3] & 2) != 0;  // exact: -0.0 coordinates listed
     std::uint32_t grid_inv = 0;
     for (int i = 0; i < 4; ++i) grid_inv |= std::uint32_t(data[4 + i]) << (8 * i);
     std::size_t nres = 0;
@@ -1275,6 +1294,21 @@ inline SideChains decode_sidechains(const std::uint8_t* data, std::size_t size,
                     double& v = sc.xyz[(r * kMaxSideAtoms + i) * 3 + k];
                     v = double(std::llround(v * g) + d) / g;
                 }
+            }
+        }
+        if (neg_zero) {
+            auto get32 = [&]() {
+                const std::uint32_t lo = dec.decode_bits(16);
+                return lo | (std::uint32_t(dec.decode_bits(16)) << 16);
+            };
+            const std::size_t cnt = get32();
+            if (cnt > sc.xyz.size())
+                throw std::runtime_error("decode_sidechains: bad -0.0 list");
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const std::size_t j = get32();
+                if (j >= sc.xyz.size())
+                    throw std::runtime_error("decode_sidechains: bad -0.0 list");
+                if (sc.xyz[j] == 0.0) sc.xyz[j] = -0.0;
             }
         }
     }

@@ -55,11 +55,13 @@ __all__ = [
 try:
     from gapdb._core import (  # noqa: F401
         compress,
+        compress_ca,
         compress_bfactors,
         compress_sidechains,
         decompress,
         decompress_bfactors,
         decompress_sidechains,
+        is_ca_blob,
         sidechain_table,
         reverse_ic,
         to_cartesian,
@@ -80,11 +82,12 @@ except ImportError as exc:  # pragma: no cover
         raise ImportError(_MSG) from _IMPORT_ERROR
 
     to_cartesian = to_cartesian_batch = to_internal = reverse_ic = _missing
-    compress = decompress = _missing
+    compress = decompress = compress_ca = is_ca_blob = _missing
     compress_sidechains = decompress_sidechains = sidechain_table = _missing
     compress_bfactors = decompress_bfactors = _missing
 else:
     __all__ += ["to_cartesian", "to_cartesian_batch", "to_internal",
-                "reverse_ic", "compress", "decompress",
+                "reverse_ic", "compress", "decompress", "compress_ca",
+                "is_ca_blob",
                 "compress_sidechains", "decompress_sidechains",
                 "sidechain_table", "compress_bfactors", "decompress_bfactors"]

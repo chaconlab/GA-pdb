@@ -61,6 +61,13 @@ namespace gapdb {
 inline constexpr double kCNMin = 1.0;
 inline constexpr double kCNMax = 1.6;
 
+// C-alpha traces (encode_ca): consecutive CA atoms are 3.80 A apart across a
+// trans peptide and ~2.9 A across a cis one; anything outside this range is
+// a chain break (a single missing residue already leaves >= 4.5 A). The same
+// range is the quantisation interval of the virtual CA-CA bond.
+inline constexpr double kCAMin = 2.6;
+inline constexpr double kCAMax = 4.3;
+
 struct CodecParams {
     unsigned t_bits = 11;        // torsions; measured to saturate near 11
     unsigned v_bits = 10;        // valence angles; the error floor below ~10
@@ -76,7 +83,48 @@ struct CodecParams {
     double opt_ca_weight = 2.0;  // extra weight on CA atoms during 2nd-pass opt
     int opt_iters = 1;           // Levenberg-Marquardt iterations per block candidate; 1 is
                                  // as accurate as 4 once quantisation dominates, ~2.4x faster
+    unsigned b_bits = 7;         // C-alpha traces only (encode_ca): virtual CA-CA bond
+                                 // over [kCAMin, kCAMax]; 0 stores one mean. Unused by
+                                 // the N/CA/C codec, whose bonds are three class means.
 };
+
+// The C-alpha trace codec's defaults. A CA trace has one atom per residue, so
+// its angles cost a third of a backbone's while an anchor (three atoms) costs
+// the same, and the best stride moves up. Over (stride, t, v, b) on
+// pdb_continuous100 with optimize_dihedrals, strides 25-35 hold the
+// accuracy/size front between 3.3 and 4.0 B/res; at stride 30:
+//
+//      t  v  b    B/res   CA RMSD (max)
+//     11  9  6    3.28    0.0252 (0.093)   compact
+//     12  9  6    3.40    0.0204 (0.108)
+//     12 10  7    3.65    0.0164 (0.079)   default
+//     13 10  7    3.77    0.0143 (0.086)
+//
+// against 4.53 B/res / 0.0102 A at stride 10 (t 11, v 10, b 8, 10-bit
+// deltas). Prefix widths 7-9 for the range coder only cost more (the models
+// learn slower than a few-hundred-residue chain repays).
+//
+// Delta anchors drop to 7 bits (+-0.64 A at 0.01 A): no delta or terminal
+// anchor overflowed on either corpus at stride 30, while at 6 bits a few
+// terminal anchors fell back to forward-only rebuilds (0.47 A at a chain end).
+inline CodecParams ca_params() {
+    CodecParams p;
+    p.delta_stride = 30;
+    p.t_bits = 12;
+    p.v_bits = 10;
+    p.b_bits = 7;
+    p.delta_bits = 7;
+    return p;
+}
+
+// The compact C-alpha setting of the table above (3.28 B/res at stride 30).
+inline CodecParams ca_compact_params() {
+    CodecParams p = ca_params();
+    p.t_bits = 11;
+    p.v_bits = 9;
+    p.b_bits = 6;
+    return p;
+}
 
 struct CodecStats {
     std::size_t bytes = 0;
@@ -180,6 +228,7 @@ inline unsigned bits_for(std::uint64_t n) {
 // nearly uniform -- so one shared model would blur them together.
 struct AngleModels {
     AdaptiveModel<1u << kPrefixBits> m[6];
+    AdaptiveModel<1u << kPrefixBits> bond;  // C-alpha traces: virtual bonds
 };
 
 inline void split_widths(unsigned raw, unsigned& pre, unsigned& suf) {
@@ -189,26 +238,125 @@ inline void split_widths(unsigned raw, unsigned& pre, unsigned& suf) {
 
 }  // namespace detail
 
+namespace detail {
+
+// What the block machinery needs to know about the chain it walks. The N/CA/C
+// backbone has three atoms per residue and breaks only across the peptide
+// bond; a C-alpha trace has one, joined by a virtual CA-CA bond.
+struct ChainGeom {
+    std::uint32_t magic;
+    unsigned apr;            // atoms per residue
+    double link_lo, link_hi; // inter-residue link outside this = chain break
+    double bond_lo, bond_hi; // bonds averaged into the class means
+    bool ca;                 // C-alpha trace: per-atom bond stream, no CA weight
+};
+inline constexpr ChainGeom kBackboneGeom{0x42504147u /* "GAPB" */, 3,
+                                         kCNMin, kCNMax, kCNMin, 2.0, false};
+inline constexpr ChainGeom kCAGeom{0x41504147u /* "GAPA" */, 1,
+                                   kCAMin, kCAMax, kCAMin, kCAMax, true};
+
+// Anchors are three atoms (a frame); a block shorter than that is a whole
+// fragment of one or two residues. It is stored as its anchor, padded with
+// its last atom, and decoded straight from it.
+inline void anchor_want(const double* xyz, std::size_t s, std::size_t e,
+                        double want[9]) {
+    for (std::size_t a = 0; a < 3; ++a) {
+        const std::size_t i = std::min(s + a, e - 1);
+        for (int c = 0; c < 3; ++c) want[3 * a + c] = xyz[3 * i + c];
+    }
+}
+
+// Exact-mode residuals of a CA trace: Rice-coded rather than fixed width.
+// They are near Gaussian (sd ~10 grid units at the default settings), so the
+// fixed width the worst atom dictates wastes ~3 bits per coordinate; a Rice
+// code with the best per-chain k sits within ~0.1 bit of the entropy. A
+// quotient of kRiceEsc or more is escaped to a raw zigzag of `rb` bits.
+inline constexpr unsigned kRiceEsc = 24;
+
+inline std::uint64_t zigzag(std::int64_t v) {
+    return (std::uint64_t(v) << 1) ^ std::uint64_t(v >> 63);
+}
+inline std::int64_t unzigzag(std::uint64_t z) {
+    return std::int64_t(z >> 1) ^ -std::int64_t(z & 1);
+}
+
+inline void put_rice(BitWriter& w, const std::vector<std::int64_t>& r,
+                     unsigned rb) {
+    unsigned best_k = 0;
+    std::uint64_t best = ~std::uint64_t(0);
+    for (unsigned k = 0; k <= rb; ++k) {
+        std::uint64_t bits = 0;
+        for (std::int64_t v : r) {
+            const std::uint64_t q = zigzag(v) >> k;
+            bits += q < kRiceEsc ? q + 1 + k : kRiceEsc + rb;
+        }
+        if (bits < best) { best = bits; best_k = k; }
+    }
+    w.put(best_k, 8);
+    for (std::int64_t v : r) {
+        const std::uint64_t z = zigzag(v), q = z >> best_k;
+        if (q < kRiceEsc) {
+            for (std::uint64_t i = 0; i < q; ++i) w.put(1, 1);
+            w.put(0, 1);
+            if (best_k) w.put(z & ((std::uint64_t(1) << best_k) - 1), best_k);
+        } else {
+            for (unsigned i = 0; i < kRiceEsc; ++i) w.put(1, 1);
+            w.put(z, rb);
+        }
+    }
+}
+
+inline std::int64_t get_rice(BitReader& r, unsigned k, unsigned rb) {
+    unsigned q = 0;
+    while (q < kRiceEsc && r.get(1)) ++q;
+    if (q == kRiceEsc) return unzigzag(r.get(rb));
+    std::uint64_t z = std::uint64_t(q) << k;
+    if (k) z |= r.get(k);
+    return unzigzag(z);
+}
+
+}  // namespace detail
+
+// CA-trace blocks shorter than this are folded into the previous block (the
+// reverse build needs 8 atoms; see block_starts).
+inline constexpr std::size_t kCAMinTail = 8;
+
 // Block starts: every chain break, plus the fine stride within each run.
 inline std::vector<std::size_t> block_starts(const double* xyz, std::size_t n,
-                                             unsigned stride) {
+                                             unsigned stride,
+                                             const detail::ChainGeom& g =
+                                                 detail::kBackboneGeom) {
+    const std::size_t apr = g.apr;
     std::vector<std::size_t> seg{0};
-    for (std::size_t r = 0; 3 * r + 3 < n; ++r) {
-        const std::size_t i = 3 * r + 2;  // C of residue r -> N of r+1
+    for (std::size_t r = 0; apr * r + apr < n; ++r) {
+        const std::size_t i = apr * r + apr - 1;  // last atom of r -> first of r+1
         const double dx = xyz[3 * (i + 1)] - xyz[3 * i];
         const double dy = xyz[3 * (i + 1) + 1] - xyz[3 * i + 1];
         const double dz = xyz[3 * (i + 1) + 2] - xyz[3 * i + 2];
         const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (!(d >= kCNMin && d <= kCNMax)) seg.push_back(i + 1);
+        if (!(d >= g.link_lo && d <= g.link_hi)) seg.push_back(i + 1);
     }
     if (!stride) return seg;
     std::vector<std::size_t> out;
-    const std::size_t step = 3 * std::size_t(stride);
+    const std::size_t step = apr * std::size_t(stride);
     for (std::size_t k = 0; k < seg.size(); ++k) {
         const std::size_t e = (k + 1 < seg.size()) ? seg[k + 1] : n;
+        const std::size_t first = out.size();
         for (std::size_t s = seg[k]; s < e; s += step) out.push_back(s);
+        // A backbone block is at least one residue, three atoms: enough for
+        // its anchor frame. A CA-trace tail can be one or two atoms, which
+        // cannot carry a frame; fold any tail under kCAMinTail into the block
+        // before it, which also keeps it long enough to rebuild both ways.
+        if (g.ca && out.size() - first >= 2 && e - out.back() < kCAMinTail)
+            out.pop_back();
     }
     return out;
+}
+
+// Bits of a block-table length: blocks hold up to `stride` residues, plus a
+// folded tail on a CA trace.
+inline unsigned block_len_bits(unsigned stride, const detail::ChainGeom& g) {
+    return detail::bits_for(std::uint64_t(stride) + (g.ca ? kCAMinTail : 0));
 }
 
 
@@ -495,20 +643,18 @@ inline void optimize_dihedrals(const double* xyz, std::size_t n,
     }
 }
 
-// Encode a backbone. `xyz` is (n_atoms, 3) row-major, atoms ordered N, CA, C
-// per residue. Returns the compressed blob; `stats` is optional.
-//
-// `decoded`, if given, receives what decode() will return for this blob,
-// bit for bit (test_codec checks it). The encoder has every anchor and angle
-// the decoder will see, so this costs one block pass instead of a full
-// decode: side chains are placed on the decoded backbone, and a separate
-// decode() was ~30% of a default all-atom compress.
-inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
-                                        const CodecParams& prm,
-                                        CodecStats* stats = nullptr,
-                                        std::vector<double>* decoded = nullptr) {
-    using namespace detail;
+namespace detail {
+
+// encode() and encode_ca(): one codec over either chain geometry.
+inline std::vector<std::uint8_t> encode_chain(const double* xyz, std::size_t n,
+                                              const CodecParams& prm,
+                                              const ChainGeom& geom,
+                                              CodecStats* stats,
+                                              std::vector<double>* decoded) {
+    const unsigned apr = geom.apr;
     if (n < 3) throw std::invalid_argument("encode: need at least 3 atoms");
+    if (geom.ca && prm.b_bits > 20)
+        throw std::invalid_argument("encode_ca: b_bits must be <= 20");
 
     ICChain<double> ic;
     {
@@ -525,18 +671,34 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     // so the per-class mean costs nothing measurable. Break "bonds" are
     // excluded -- they are not bonds, and the decoder never uses them (a block
     // start's own bond slot is unused).
+    //
+    // A C-alpha trace has no such luxury: its virtual bond is 3.80 A across a
+    // trans peptide and ~2.9 A across a cis one, so it gets its own quantised,
+    // range-coded stream (b_bits; 0 falls back to one mean).
+    const bool bond_stream = geom.ca && prm.b_bits > 0;
     double mean[3] = {0, 0, 0};
     std::size_t cnt[3] = {0, 0, 0};
     for (std::size_t i = 1; i < n; ++i) {
-        if (ic.bond[i] < kCNMin || ic.bond[i] > 2.0) continue;
-        mean[i % 3] += ic.bond[i];
-        ++cnt[i % 3];
+        if (ic.bond[i] < geom.bond_lo || ic.bond[i] > geom.bond_hi) continue;
+        mean[i % apr] += ic.bond[i];
+        ++cnt[i % apr];
     }
-    for (int k = 0; k < 3; ++k) mean[k] = cnt[k] ? mean[k] / double(cnt[k]) : 1.4;
+    const double mean_dflt = geom.ca ? 3.8 : 1.4;
+    for (unsigned k = 0; k < apr; ++k)
+        mean[k] = cnt[k] ? mean[k] / double(cnt[k]) : mean_dflt;
     const float meanf[3] = {float(mean[0]), float(mean[1]), float(mean[2])};
 
     std::vector<double> qbond(n), qval(n, 0.0), qdih(n, 0.0);
-    for (std::size_t i = 1; i < n; ++i) qbond[i] = double(meanf[i % 3]);
+    std::vector<std::uint64_t> qb;
+    if (bond_stream) {
+        qb.assign(n, 0);
+        for (std::size_t i = 1; i < n; ++i) {
+            qb[i] = quant_i(ic.bond[i], kCAMin, kCAMax, prm.b_bits);
+            qbond[i] = dequant_i(qb[i], kCAMin, kCAMax, prm.b_bits);
+        }
+    } else {
+        for (std::size_t i = 1; i < n; ++i) qbond[i] = double(meanf[i % apr]);
+    }
     std::vector<std::uint64_t> qv(n, 0), qd(n, 0);
     for (std::size_t i = 2; i < n; ++i) {
         qv[i] = quant_i(ic.val[i], 0.0, M_PI, prm.v_bits);
@@ -550,7 +712,7 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     for (std::size_t i = 2; i < n; ++i) rot.set_val(i, qv[i]);
     for (std::size_t i = 3; i < n; ++i) rot.set_dih(i, qd[i]);
 
-    const auto starts = block_starts(xyz, n, prm.delta_stride);
+    const auto starts = block_starts(xyz, n, prm.delta_stride, geom);
     const std::size_t nb = starts.size();
 
     // Absolute coordinate field: origin at the box corner, width from extent.
@@ -574,7 +736,7 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
 
     // Which starts must be absolute: the first, every chain break, and every
     // abs_stride residues. Breaks are detected the same way block_starts does.
-    const auto seg_only = block_starts(xyz, n, 0);
+    const auto seg_only = block_starts(xyz, n, 0, geom);
     std::vector<std::uint8_t> is_break(n, 0);
     for (std::size_t s : seg_only) is_break[s] = 1;
 
@@ -592,7 +754,7 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
         const std::size_t s = starts[k];
         const bool forced =
             (k == 0) || is_break[s] ||
-            ((s - last_abs_atom) / 3 >= prm.abs_stride);
+            ((s - last_abs_atom) / apr >= prm.abs_stride);
         if (forced) {
             plan.absolute[k] = 1;
             last_abs_atom = s;
@@ -611,15 +773,14 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     std::vector<double> tmp;
     std::size_t promoted = 0;
     DihedralOptParams opt_prm{};
-    opt_prm.ca_weight = prm.opt_ca_weight;
+    // Every atom of a CA trace is a CA: weight them alike.
+    opt_prm.ca_weight = geom.ca ? 1.0 : prm.opt_ca_weight;
     opt_prm.max_iters = prm.opt_iters;
 
     for (std::size_t k = 0; k < nb; ++k) {
         const std::size_t s = starts[k];
         double want[9];
-        for (int a = 0; a < 3; ++a)
-            for (int c = 0; c < 3; ++c)
-                want[3 * a + c] = xyz[3 * (s + a) + c];
+        anchor_want(xyz, s, (k + 1 < nb) ? starts[k + 1] : n, want);
 
         bool use_abs = plan.absolute[k] != 0;
         double got[9];
@@ -859,9 +1020,19 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
 
     // ---- serialise -------------------------------------------------------
     BitWriter w;
-    w.put(0x42504147u, 32);  // "GAPB"
+    w.put(geom.magic, 32);   // "GAPB" (N/CA/C) or "GAPA" (C-alpha trace)
     w.put(1, 8);             // version
-    w.put((prm.bidirectional ? 1u : 0u) | (prm.exact ? 2u : 0u), 8);
+    // Exact mode must give back the input's own doubles, and a file's
+    // "-0.000" parses as -0.0, which the residual (an integer on the grid)
+    // rebuilds as +0.0. Such coordinates are listed after the residual; flag
+    // 4 says the list is there, so a blob without one is unchanged.
+    std::vector<std::uint64_t> neg_zero;
+    if (prm.exact)
+        for (std::size_t j = 0; j < 3 * n; ++j)
+            if (xyz[j] == 0.0 && std::signbit(xyz[j])) neg_zero.push_back(j);
+    w.put((prm.bidirectional ? 1u : 0u) | (prm.exact ? 2u : 0u) |
+              (neg_zero.empty() ? 0u : 4u),
+          8);
     w.put(prm.t_bits, 8);
     w.put(prm.v_bits, 8);
     w.put(prm.delta_stride, 16);
@@ -872,7 +1043,8 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     w.put(std::uint64_t(std::llround(1.0 / prm.anchor_quantum)), 32);
     w.put(aq_inv, 32);
     w.put(n, 32);
-    for (int k = 0; k < 3; ++k) {
+    if (geom.ca) w.put(prm.b_bits, 8);
+    for (unsigned k = 0; k < (bond_stream ? 0u : apr); ++k) {
         std::uint32_t bits;
         std::memcpy(&bits, &meanf[k], 4);
         w.put(bits, 32);
@@ -890,11 +1062,11 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
         w.put(bits, 32);
     }
 
-    const unsigned len_bits = bits_for(prm.delta_stride);
+    const unsigned len_bits = block_len_bits(prm.delta_stride, geom);
     w.put(nb, 32);
     for (std::size_t k = 0; k < nb; ++k) {
         const std::size_t e = (k + 1 < nb) ? starts[k + 1] : n;
-        w.put((e - starts[k]) / 3, len_bits);
+        w.put((e - starts[k]) / apr, len_bits);
         w.put(plan.absolute[k], 1);
         w.put(plan.continues[k], 1);
         w.put(has_term[k], 1);
@@ -906,12 +1078,14 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     std::vector<std::uint8_t> angle_bytes;
     std::size_t angle_bits = 0;
     const std::size_t angle_bits_raw =
-        (n >= 2 ? (n - 2) * prm.v_bits : 0) + (n >= 3 ? (n - 3) * prm.t_bits : 0);
+        (n >= 2 ? (n - 2) * prm.v_bits : 0) + (n >= 3 ? (n - 3) * prm.t_bits : 0) +
+        (bond_stream ? (n - 1) * prm.b_bits : 0);
     if (prm.entropy) {
         AngleModels am;
-        unsigned vpre, vsuf, tpre, tsuf;
+        unsigned vpre, vsuf, tpre, tsuf, bpre, bsuf;
         split_widths(prm.v_bits, vpre, vsuf);
         split_widths(prm.t_bits, tpre, tsuf);
+        split_widths(bond_stream ? prm.b_bits : 0, bpre, bsuf);
         RangeEncoder enc(angle_bytes);
         auto put_sym = [&](AdaptiveModel<1u << kPrefixBits>& m,
                            std::uint64_t q, unsigned suf) {
@@ -924,9 +1098,11 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
                                 1u << suf);
         };
         for (std::size_t i = 2; i < n; ++i)
-            put_sym(am.m[3 + i % 3], qv[i], vsuf);
+            put_sym(am.m[3 + i % apr], qv[i], vsuf);
         for (std::size_t i = 3; i < n; ++i)
-            put_sym(am.m[i % 3], qd[i], tsuf);
+            put_sym(am.m[i % apr], qd[i], tsuf);
+        if (bond_stream)
+            for (std::size_t i = 1; i < n; ++i) put_sym(am.bond, qb[i], bsuf);
         enc.flush();
         angle_bits = 8 * angle_bytes.size();
     } else {
@@ -937,6 +1113,8 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     if (!prm.entropy) {
         for (std::size_t i = 2; i < n; ++i) w.put(qv[i], prm.v_bits);
         for (std::size_t i = 3; i < n; ++i) w.put(qd[i], prm.t_bits);
+        if (bond_stream)
+            for (std::size_t i = 1; i < n; ++i) w.put(qb[i], prm.b_bits);
     }
 
     std::size_t ai = 0, di = 0;
@@ -962,8 +1140,13 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
         for (std::size_t k = 0; k < nb; ++k) {
             const std::size_t s = starts[k];
             const std::size_t e = (k + 1 < nb) ? starts[k + 1] : n;
-            build_block(qbond, rot, s, e, &anchor[9 * k], fwd);
             const std::size_t len = e - s;
+            if (len < 3) {  // a one- or two-residue fragment: its anchor
+                for (std::size_t j = 0; j < 3 * len; ++j)
+                    rec[3 * s + j] = anchor[9 * k + j];
+                continue;
+            }
+            build_block(qbond, rot, s, e, &anchor[9 * k], fwd);
             const bool rev_ok =
                 prm.bidirectional && len >= 8 &&
                 ((plan.continues[k] && e + 3 <= n) || has_term[k]);
@@ -1006,13 +1189,23 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
         const unsigned rb = bits_for(std::uint64_t(worst) + 1) + 1;
         const std::size_t before = w.bits_written();
         w.put(rb, 8);
-        for (std::size_t j = 0; j < 3 * n; ++j) w.put_signed(r[j], rb);
+        if (geom.ca)
+            put_rice(w, r, rb);
+        else
+            for (std::size_t j = 0; j < 3 * n; ++j) w.put_signed(r[j], rb);
+        if (!neg_zero.empty()) {
+            const unsigned ib = bits_for(3 * n);
+            w.put(neg_zero.size(), 32);
+            for (std::uint64_t j : neg_zero) w.put(j, ib);
+        }
         residual_bits = w.bits_written() - before;
         // decode() applies the residual to its own reconstruction in exactly
         // this form.
-        if (decoded)
+        if (decoded) {
             for (std::size_t j = 0; j < 3 * n; ++j)
                 rec[j] = double(std::llround(rec[j] * g) + r[j]) / g;
+            for (std::uint64_t j : neg_zero) rec[j] = -0.0;
+        }
     }
     if (decoded) *decoded = std::move(rec);
 
@@ -1058,8 +1251,53 @@ inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
     return blob;
 }
 
+}  // namespace detail
 
-// Decode a blob produced by encode(). Returns (n_atoms, 3) row-major.
+// Encode a backbone. `xyz` is (n_atoms, 3) row-major, atoms ordered N, CA, C
+// per residue. Returns the compressed blob; `stats` is optional.
+//
+// `decoded`, if given, receives what decode() will return for this blob,
+// bit for bit (test_codec checks it). The encoder has every anchor and angle
+// the decoder will see, so this costs one block pass instead of a full
+// decode: side chains are placed on the decoded backbone, and a separate
+// decode() was ~30% of a default all-atom compress.
+inline std::vector<std::uint8_t> encode(const double* xyz, std::size_t n,
+                                        const CodecParams& prm,
+                                        CodecStats* stats = nullptr,
+                                        std::vector<double>* decoded = nullptr) {
+    return detail::encode_chain(xyz, n, prm, detail::kBackboneGeom, stats,
+                                decoded);
+}
+
+// Encode a C-alpha trace: `ca` is (n_res, 3) row-major, one CA per residue.
+//
+// The chain is the CA virtual-bond chain: a virtual bond (CA(i-1)-CA(i),
+// stored per residue, b_bits), a virtual bond angle and the CA pseudo-
+// dihedral CA(i-3)-CA(i-2)-CA(i-1)-CA(i), all on the same spinor builder,
+// hybrid anchors, bidirectional blend, optional dihedral refinement and
+// exact-mode residual as the backbone codec. Pass ca_params() for the tuned
+// defaults (stride 30). decode() recognises the blob and returns (n_res, 3).
+inline std::vector<std::uint8_t> encode_ca(const double* ca, std::size_t n_res,
+                                           const CodecParams& prm = ca_params(),
+                                           CodecStats* stats = nullptr,
+                                           std::vector<double>* decoded = nullptr) {
+    return detail::encode_chain(ca, n_res, prm, detail::kCAGeom, stats, decoded);
+}
+
+// Is this blob a C-alpha trace (encode_ca) rather than an N/CA/C backbone?
+inline bool is_ca_blob(const std::uint8_t* data, std::size_t size) {
+    if (size < 8) return false;
+    std::uint32_t head = 0;
+    for (int i = 0; i < 4; ++i) head |= std::uint32_t(data[i]) << (8 * i);
+    if (head < 4 || std::size_t(head) + 4 > size) return false;
+    BitReader r(data + 4, head);
+    return r.get(32) == detail::kCAGeom.magic;
+}
+
+
+// Decode a blob produced by encode() or encode_ca(). Returns (n_atoms, 3)
+// row-major: N/CA/C atoms for a backbone blob, one CA per residue for a
+// C-alpha trace (is_ca_blob tells them apart).
 //
 // Decoding is sequential across a run of delta-anchored blocks, because each
 // delta anchor is a correction to what the previous block predicts. It can
@@ -1078,12 +1316,17 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
     if (std::size_t(head) + 4 > size)
         throw std::runtime_error("decode: bad section length");
     BitReader r(data + 4, head);
-    if (r.get(32) != 0x42504147u) throw std::runtime_error("decode: bad magic");
+    const std::uint32_t magic = std::uint32_t(r.get(32));
+    if (magic != kBackboneGeom.magic && magic != kCAGeom.magic)
+        throw std::runtime_error("decode: bad magic");
+    const ChainGeom& geom = magic == kCAGeom.magic ? kCAGeom : kBackboneGeom;
+    const unsigned apr = geom.apr;
     const unsigned version = unsigned(r.get(8));
     if (version != 1) throw std::runtime_error("decode: unsupported version");
     const unsigned flags = unsigned(r.get(8));
     const bool bidir = flags & 1u;
     const bool exact = flags & 2u;
+    const bool neg_zero = flags & 4u;  // exact mode: -0.0 coordinates listed
     CodecParams prm;
     prm.t_bits = unsigned(r.get(8));
     prm.v_bits = unsigned(r.get(8));
@@ -1094,9 +1337,14 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
     const double dq = 1.0 / double(r.get(32));
     const std::uint64_t aq_inv = r.get(32);
     const std::size_t n = std::size_t(r.get(32));
+    if (geom.ca) {
+        prm.b_bits = unsigned(r.get(8));
+        if (prm.b_bits > 20) throw std::runtime_error("decode: bad bond width");
+    }
+    const bool bond_stream = geom.ca && prm.b_bits > 0;
 
-    float meanf[3];
-    for (int k = 0; k < 3; ++k) {
+    float meanf[3] = {0, 0, 0};
+    for (unsigned k = 0; k < (bond_stream ? 0u : apr); ++k) {
         const std::uint32_t bits = std::uint32_t(r.get(32));
         std::memcpy(&meanf[k], &bits, 4);
     }
@@ -1115,7 +1363,7 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
         extent = f;
     }
 
-    const unsigned len_bits = bits_for(prm.delta_stride);
+    const unsigned len_bits = block_len_bits(prm.delta_stride, geom);
     const std::size_t nb = std::size_t(r.get(32));
     std::vector<std::size_t> starts(nb);
     std::vector<std::uint8_t> absolute(nb), continues(nb), has_term(nb);
@@ -1123,7 +1371,7 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
         std::size_t at = 0;
         for (std::size_t k = 0; k < nb; ++k) {
             starts[k] = at;
-            at += 3 * std::size_t(r.get(len_bits));
+            at += apr * std::size_t(r.get(len_bits));
             absolute[k] = std::uint8_t(r.get(1));
             continues[k] = std::uint8_t(r.get(1));
             has_term[k] = std::uint8_t(r.get(1));
@@ -1132,7 +1380,8 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
     }
 
     std::vector<double> qbond(n, 0.0), qval(n, 0.0), qdih(n, 0.0);
-    for (std::size_t i = 1; i < n; ++i) qbond[i] = double(meanf[i % 3]);
+    if (!bond_stream)
+        for (std::size_t i = 1; i < n; ++i) qbond[i] = double(meanf[i % apr]);
     ChainRotors rot(n, prm.v_bits, prm.t_bits);
 
     const bool entropy = r.get(1) != 0;
@@ -1141,9 +1390,10 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
         if (4 + std::size_t(head) + angle_len > size)
             throw std::runtime_error("decode: angle section overruns blob");
         AngleModels am;
-        unsigned vpre, vsuf, tpre, tsuf;
+        unsigned vpre, vsuf, tpre, tsuf, bpre, bsuf;
         split_widths(prm.v_bits, vpre, vsuf);
         split_widths(prm.t_bits, tpre, tsuf);
+        split_widths(bond_stream ? prm.b_bits : 0, bpre, bsuf);
         RangeDecoder dec(data + 4 + head, angle_len);
         auto get_sym = [&](AdaptiveModel<1u << kPrefixBits>& m,
                            unsigned suf) -> std::uint64_t {
@@ -1159,15 +1409,19 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
             return q;
         };
         for (std::size_t i = 2; i < n; ++i) {
-            const std::uint64_t q = get_sym(am.m[3 + i % 3], vsuf);
+            const std::uint64_t q = get_sym(am.m[3 + i % apr], vsuf);
             qval[i] = dequant_i(q, 0.0, M_PI, prm.v_bits);
             rot.set_val(i, q);
         }
         for (std::size_t i = 3; i < n; ++i) {
-            const std::uint64_t q = get_sym(am.m[i % 3], tsuf);
+            const std::uint64_t q = get_sym(am.m[i % apr], tsuf);
             qdih[i] = dequant_i(q, -M_PI, M_PI, prm.t_bits);
             rot.set_dih(i, q);
         }
+        if (bond_stream)
+            for (std::size_t i = 1; i < n; ++i)
+                qbond[i] = dequant_i(get_sym(am.bond, bsuf), kCAMin, kCAMax,
+                                     prm.b_bits);
     } else {
         for (std::size_t i = 2; i < n; ++i) {
             const std::uint64_t q = r.get(prm.v_bits);
@@ -1179,6 +1433,10 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
             qdih[i] = dequant_i(q, -M_PI, M_PI, prm.t_bits);
             rot.set_dih(i, q);
         }
+        if (bond_stream)
+            for (std::size_t i = 1; i < n; ++i)
+                qbond[i] = dequant_i(r.get(prm.b_bits), kCAMin, kCAMax,
+                                     prm.b_bits);
     }
 
     // Anchors, in the same order the encoder simulated them.
@@ -1190,10 +1448,12 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
                 anchor[9 * k + j] = dequant_i(r.get(abs_bits), lo[j % 3],
                                               lo[j % 3] + extent, abs_bits);
         } else {
+            if (k == 0) throw std::runtime_error("decode: first anchor not absolute");
             const std::size_t ps = starts[k - 1];
             const std::size_t s = starts[k];
             build_block(qbond, rot, ps, std::min(s + 3, n),
                         &anchor[9 * (k - 1)], tmp);
+            if (tmp.size() < 9) throw std::runtime_error("decode: bad delta anchor");
             const std::size_t off = tmp.size() - 9;
             for (int j = 0; j < 9; ++j) {
                 const std::int64_t res = r.get_signed(prm.delta_bits);
@@ -1211,6 +1471,7 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
         const std::size_t s0 = starts[k];
         const std::size_t e = (k + 1 < nb) ? starts[k + 1] : n;
         build_block(qbond, rot, s0, e, &anchor[9 * k], tmp);
+        if (tmp.size() < 9) throw std::runtime_error("decode: bad terminal anchor");
         const std::size_t off = tmp.size() - 9;
         for (int j = 0; j < 9; ++j)
             term_anchor[9 * k + j] =
@@ -1230,6 +1491,11 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
         const std::size_t s = starts[k];
         const std::size_t e = (k + 1 < nb) ? starts[k + 1] : n;
         const std::size_t len = e - s;
+        if (len < 3) {  // a one- or two-residue fragment: its anchor
+            for (std::size_t j = 0; j < 3 * len; ++j)
+                out[3 * s + j] = anchor[9 * k + j];
+            continue;
+        }
         build_block(qbond, rot, s, e, &anchor[9 * k], fwd);
         const bool rev_ok = bidir && len >= 8 &&
                             ((continues[k] && e + 3 <= n) || has_term[k]);
@@ -1287,10 +1553,25 @@ inline std::vector<double> decode(const std::uint8_t* data, std::size_t size,
 
     if (exact) {
         const unsigned rb = unsigned(r.get(8));
+        if (rb == 0 || rb > 63) throw std::runtime_error("decode: bad residual width");
+        const unsigned rice_k = geom.ca ? unsigned(r.get(8)) : 0;
+        if (rice_k > rb) throw std::runtime_error("decode: bad residual code");
         const double g = double(aq_inv);
         for (std::size_t j = 0; j < 3 * n; ++j) {
-            const std::int64_t res = r.get_signed(rb);
+            const std::int64_t res =
+                geom.ca ? get_rice(r, rice_k, rb) : r.get_signed(rb);
             out[j] = double(std::llround(out[j] * g) + res) / g;
+        }
+        if (neg_zero) {
+            const unsigned ib = bits_for(3 * n);
+            const std::size_t cnt = std::size_t(r.get(32));
+            if (cnt > 3 * n) throw std::runtime_error("decode: bad -0.0 list");
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const std::size_t j = std::size_t(r.get(ib));
+                if (j >= 3 * n || out[j] != 0.0)
+                    throw std::runtime_error("decode: bad -0.0 list");
+                out[j] = -0.0;
+            }
         }
     }
 

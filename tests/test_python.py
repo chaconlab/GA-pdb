@@ -134,3 +134,51 @@ def test_compress_return_decoded_matches_decompress():
         blob, dec = gapdb.compress(xyz, return_decoded=True, **kw)
         assert blob == gapdb.compress(xyz, **kw)
         assert np.array_equal(dec, gapdb.decompress(blob))
+
+
+def _ca_trace(n_res=150, seed=3):
+    # A CA trace with realistic virtual-bond geometry: 3.80 A bonds, one cis
+    # (2.9 A), pseudo-angles and pseudo-dihedrals around helix and strand.
+    rng = np.random.default_rng(seed)
+    bond = np.full(n_res, 3.80)
+    bond[40] = 2.90
+    val = np.pi - np.radians(rng.choice([91.0, 120.0], n_res) + rng.normal(0, 4, n_res))
+    dih = np.radians(rng.choice([50.0, -170.0], n_res) + rng.normal(0, 10, n_res))
+    bond[0] = val[:2] = dih[:3] = 0.0
+    xyz = gapdb.to_cartesian(bond, val, dih)
+    return np.round(xyz, 3)
+
+
+def test_compress_ca_roundtrip():
+    ca = _ca_trace()
+    for kw in ({}, {"optimize_dihedrals": True}, {"compact": True},
+               {"delta_stride": 10, "t_bits": 11}):
+        blob, dec = gapdb.compress_ca(ca, return_decoded=True, **kw)
+        out = gapdb.decompress(blob)
+        assert gapdb.is_ca_blob(blob)
+        assert out.shape == ca.shape
+        assert np.array_equal(dec, out)
+        assert np.sqrt(((out - ca) ** 2).sum(1).mean()) < 0.08
+        assert len(blob) < 5 * len(ca)
+
+
+def test_compress_ca_exact_and_breaks():
+    ca = _ca_trace(200)
+    ca = np.concatenate([ca[:90], ca[95:96] + 20.0, ca[110:]])  # gap, lone residue
+    blob = gapdb.compress_ca(ca, exact=True, grid=0.001, compact=True)
+    out = gapdb.decompress(blob)
+    assert np.array_equal(np.rint(out * 1000), np.rint(ca * 1000))
+
+
+def test_backbone_blob_is_not_ca():
+    xyz = gapdb.read_structure(
+        "data/pdb_continuous100/" + sorted(
+            __import__("os").listdir("data/pdb_continuous100"))[0]).backbone
+    blob = gapdb.compress(xyz)
+    assert not gapdb.is_ca_blob(blob)
+    ca = np.ascontiguousarray(xyz[1::3])
+    cb = gapdb.compress_ca(ca, optimize_dihedrals=True)
+    assert gapdb.is_ca_blob(cb)
+    assert len(cb) < 0.6 * len(blob)
+    out = gapdb.decompress(cb)
+    assert np.abs(out - ca).max() < 0.2

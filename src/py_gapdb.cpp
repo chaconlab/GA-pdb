@@ -214,6 +214,48 @@ nb::object compress(In2D xyz, unsigned t_bits, unsigned v_bits,
     return nb::make_tuple(std::move(b), own<OutXYZ>(out, n, 3));
 }
 
+using OptU = std::optional<unsigned>;
+
+nb::object compress_ca(In2D xyz, bool compact, bool exact, double grid,
+                       bool optimize_dihedrals, OptU delta_stride, OptU t_bits,
+                       OptU v_bits, OptU b_bits, unsigned abs_stride,
+                       OptU delta_bits, bool bidirectional, bool entropy,
+                       bool return_decoded) {
+    if (xyz.shape(1) != 3)
+        throw std::invalid_argument("coordinates must be (n, 3)");
+    CodecParams p = compact ? ca_compact_params() : ca_params();
+    auto set = [](const OptU& o, unsigned& f) { if (o) f = *o; };
+    set(delta_stride, p.delta_stride);
+    set(t_bits, p.t_bits);
+    set(v_bits, p.v_bits);
+    set(b_bits, p.b_bits);
+    set(delta_bits, p.delta_bits);
+    p.abs_stride = abs_stride;
+    p.bidirectional = bidirectional;
+    p.exact = exact;
+    p.abs_quantum = grid;
+    p.entropy = entropy;
+    p.optimize_dihedrals = optimize_dihedrals;
+    std::vector<std::uint8_t> blob;
+    std::vector<T> dec;
+    const T* data = xyz.data();
+    const std::size_t n = xyz.shape(0);
+    {
+        nb::gil_scoped_release release;
+        blob = encode_ca(data, n, p, nullptr, return_decoded ? &dec : nullptr);
+    }
+    nb::bytes b(reinterpret_cast<const char*>(blob.data()), blob.size());
+    if (!return_decoded) return nb::object(std::move(b));
+    T* out = new T[n * 3];
+    std::memcpy(out, dec.data(), n * 3 * sizeof(T));
+    return nb::make_tuple(std::move(b), own<OutXYZ>(out, n, 3));
+}
+
+bool is_ca_blob_py(nb::bytes blob) {
+    return is_ca_blob(reinterpret_cast<const std::uint8_t*>(blob.c_str()),
+                      blob.size());
+}
+
 OutXYZ decompress(nb::bytes blob, unsigned n_threads) {
     std::vector<T> xyz;
     const auto* p = reinterpret_cast<const std::uint8_t*>(blob.c_str());
@@ -402,8 +444,37 @@ instead of a full decode -- pass it as backbone_decoded to
 compress_sidechains.
 )doc");
 
+    m.def("compress_ca", &compress_ca, nb::arg("xyz"),
+          nb::arg("compact") = false, nb::arg("exact") = false,
+          nb::arg("grid") = 0.001, nb::arg("optimize_dihedrals") = false,
+          nb::arg("delta_stride") = nb::none(), nb::arg("t_bits") = nb::none(),
+          nb::arg("v_bits") = nb::none(), nb::arg("b_bits") = nb::none(),
+          nb::arg("abs_stride") = 200, nb::arg("delta_bits") = nb::none(),
+          nb::arg("bidirectional") = true, nb::arg("entropy") = true,
+          nb::arg("return_decoded") = false,
+          R"doc(Compress a C-alpha trace given as (n_res, 3) CA coordinates.
+
+The trace is a chain of virtual CA-CA bonds: per residue a virtual bond
+(b_bits over 2.6-4.3 A, so cis peptides stay exact), a virtual bond angle and
+the CA pseudo-dihedral CA(i-3)-CA(i-2)-CA(i-1)-CA(i), on the same hybrid
+anchoring as compress(). A CA-CA distance outside 2.6-4.3 A is a chain break.
+
+Defaults are tuned for stride 30 (t_bits 12, v_bits 10, b_bits 7, 7-bit
+delta anchors): ~3.65 B/res at 0.016 A CA RMSD with optimize_dihedrals=True.
+compact=True takes t_bits 11, v_bits 9, b_bits 6 (~3.3 B/res, 0.025 A);
+any width or stride given explicitly overrides either preset. exact=True
+appends a Rice-coded residual reproducing the input on `grid` (see compress).
+
+decompress(blob) returns the (n_res, 3) trace; is_ca_blob(blob) tells a CA
+blob from a backbone one.
+)doc");
+
+    m.def("is_ca_blob", &is_ca_blob_py, nb::arg("blob"),
+          "True for a compress_ca() blob, False for a compress() backbone.");
+
     m.def("decompress", &decompress, nb::arg("blob"), nb::arg("n_threads") = 1,
-          "Decompress to (n, 3) coordinates.\n\n"
+          "Decompress to (n, 3) coordinates: N/CA/C atoms for a compress()\n"
+          "blob, one CA per residue for a compress_ca() one.\n\n"
           "Blocks are independent once the anchors are decoded, so n_threads\n"
           "splits that pass; 0 uses hardware_concurrency(). The anchor pass is\n"
           "sequential by construction, since a delta anchor corrects what the\n"

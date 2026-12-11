@@ -127,7 +127,21 @@ Built directly on the spinor chain engine (`include/gapdb/codec.hpp`,
   residue's side-chain $\chi$ and bond-angle ticks against the decoded backbone.
 - **Exact mode:** appends an integer residual on the file's deposition grid
   (`0.001 Å` for PDB, often `0.0001`–`0.00001 Å` for mmCIF; `infer_grid` picks
-  it).
+  it). Decoding returns the parsed input's own doubles bit for bit, including
+  the sign of `-0.000` coordinates, which are listed after the residual (a
+  flag bit marks the list, so blobs without one are unchanged).
+  `bench_datasets` checks bitwise identity for every exact row.
+- **Cα-only traces (`encode_ca` / `compress_ca`):** the same machinery on the
+  Cα virtual-bond chain — per residue a virtual CA–CA bond (quantised, so cis
+  peptides at ~2.9 Å stay in the chain), a virtual bond angle and the Cα
+  pseudo-dihedral CA(i−3)–CA(i−2)–CA(i−1)–CA(i). A CA–CA distance outside
+  `[2.6, 4.3] Å` is a break; one- and two-residue fragments are stored as
+  their anchors. One atom per residue makes anchors relatively three times
+  dearer, so the optimum stride moves up: a sweep over (stride, torsion,
+  angle, bond bits) puts strides 25–35 on the accuracy/size front, and the
+  defaults are tuned at `s=30` (12/10/7 bits, 7-bit delta anchors); `compact`
+  uses 11/9/6. Exact mode Rice-codes its residual (−0.48 B/res against fixed
+  width). `decompress` recognises the blob (`is_ca_blob`).
 
 ```python
 import gapdb
@@ -154,6 +168,14 @@ blob_ex = gapdb.compress(st.backbone, exact=True, grid=grid)
 
 bf = gapdb.compress_bfactors(st.b_backbone[1::3])  # CA B-factor or pLDDT
 b  = gapdb.decompress_bfactors(bf)
+
+# C-alpha only: (n_res, 3) CA trace, s=30 defaults; compact / exact variants
+ca      = st.backbone[1::3].copy()
+blob_ca = gapdb.compress_ca(ca, optimize_dihedrals=True)          # ~3.65 B/res
+blob_cc = gapdb.compress_ca(ca, compact=True, optimize_dihedrals=True)  # ~3.3 B/res
+blob_ce = gapdb.compress_ca(ca, exact=True, grid=grid, compact=True,
+                            optimize_dihedrals=True)
+ca_xyz  = gapdb.decompress(blob_ca)             # (n_res, 3)
 ```
 
 #### Continuous chains (`data/pdb_continuous100`, 100 X-ray structures, 19,249 residues)
@@ -169,6 +191,12 @@ All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per resi
 | GA-pdb compact bb only (`s=10`) | **7.24** | 0.0338 Å (0.137) | — | — | **3789.6** | **5147.5** |
 | GA-pdb compact bb only, opt (`s=10`) | **7.24** | **0.0205 Å** (**0.105**) | — | — | 461.0 | 5135.7 |
 | GA-pdb exact (`s=10`, bb+sc) | 31.48 | **0** (0.000) | **0** (0.000) | **0** (0.000) | 164.2 | 1164.8 |
+| GA-pdb Cα opt (`s=10`) | 4.21 | 0.0101 Å (0.049) | — | — | 1370† | 10360† |
+| GA-pdb Cα (`s=30`) | 3.65 | 0.0297 Å (0.128) | — | — | 8560† | 11840† |
+| GA-pdb Cα opt (`s=30`) | 3.65 | 0.0164 Å (0.079) | — | — | 1330† | 11840† |
+| GA-pdb Cα compact (`s=30`) | **3.28** | 0.0515 Å (0.214) | — | — | **8800†** | **12070†** |
+| GA-pdb Cα compact opt (`s=30`) | **3.28** | 0.0252 Å (0.093) | — | — | 1330† | 12200† |
+| GA-pdb Cα exact (`s=30`) | 5.73 | **0** (0.000) | — | — | 1230† | 8880† |
 
 #### Broken chains with missing residues (`data/pdb_broken50`, 50 X-ray structures, 9,440 residues, 53 gaps `3.8–35.6 Å`)
 
@@ -180,9 +208,17 @@ All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per resi
 | GA-pdb compact bb only (`s=10`) | **7.33** | 0.0363 Å (0.159) | — | — | **3760.6** | 5064.1 |
 | GA-pdb compact bb only, opt (`s=10`) | **7.33** | **0.0226 Å** (**0.125**) | — | — | 459.2 | **5080.4** |
 | GA-pdb exact (`s=10`, bb+sc) | 35.07 | **0** (0.000) | **0** (0.000) | **0** (0.000) | 159.6 | 1166.7 |
+| GA-pdb Cα opt (`s=10`) | 4.33 | 0.0101 Å (0.045) | — | — | 1375† | 10200† |
+| GA-pdb Cα (`s=30`) | 3.77 | 0.0316 Å (0.131) | — | — | 8330† | 11570† |
+| GA-pdb Cα opt (`s=30`) | 3.77 | 0.0164 Å (0.112) | — | — | 1320† | 11510† |
+| GA-pdb Cα compact (`s=30`) | **3.40** | 0.0542 Å (0.223) | — | — | **8500†** | **11750†** |
+| GA-pdb Cα compact opt (`s=30`) | **3.40** | 0.0251 Å (0.098) | — | — | 1340† | 11800† |
+| GA-pdb Cα exact (`s=30`) | 6.30 | **0** (0.000) | — | — | 1210† | 8470† |
 
 Notes:
 - `compact bb only` stores only the backbone (no side chains or B-factors).
+- `Cα` rows store only the Cα trace (`compress_ca`); their backbone column is the Cα RMSD. At the same bit widths, `s=30` with `opt` gives 0.0164 Å for 3.65 B/res against 0.0101 Å for 4.21 B/res at `s=10`. Across the full sweep, strides 25–35 hold the size/accuracy front from 3.3 to 4.0 B/res (e.g. `s=30` at 13/10/7 bits reaches 0.0143 Å at 3.77 B/res). `Cα exact` uses the compact widths, the smallest exact setting found; like every exact row it decodes bit-identical to the parsed input.
+- † Cα throughput was measured while the machine was fully loaded. Each figure is the median of 7 runs pinned to one P-core, scaled by the ratio of the same run's `GA-pdb default` row to that row's figure above (spread ±2%). Re-run `./build/bench_datasets` on an idle machine to replace them.
 - Multi-structure compression (`bench_datasets -j0` on the 24-core i9-14900KF) scales `opt bb+sc (s=10)` from ~166 to ~1510 kres/s on `pdb_continuous100` (~975 kres/s on `pdb_broken50`).
 
 #### GPU side-chain refinement (`src/sidechain_cuda.cu`, `bench/bench_sc_cuda.cu`)

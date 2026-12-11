@@ -164,7 +164,7 @@ if(GAPDB_BUILD_TESTS)
   # test_cuda_kernel compiles src/backbone_cuda.cu as host code through
   # tests/cuda_host_shim.hpp, so the kernel's arithmetic and indexing are
   # checked on every build even without NVIDIA hardware.
-  foreach(t test_roundtrip test_costmap test_batch test_codec test_sidechain
+  foreach(t test_roundtrip test_costmap test_batch test_codec test_ca_codec test_sidechain
             test_state_anchor test_block_simd test_cuda_kernel test_bfactor
             test_optimize)
     add_executable(${t} tests/${t}.cpp)

@@ -283,6 +283,7 @@ decode_kernel(int m, const int *order, const Job *jobs, const uint8_t *blobs, ui
   BitR r{data + 4, head, 0, false};
   if (r.get(32) != 0x42504147u || r.get(8) != 1) return fail(1);
   const unsigned flags = (unsigned)r.get(8); const bool bidir = flags & 1u, exact = flags & 2u;
+  if (flags & 4u) return fail(2);   // exact blob listing -0.0 coordinates: the host decoder restores them
   const unsigned t_bits = (unsigned)r.get(8), v_bits = (unsigned)r.get(8);
   const unsigned delta_stride = (unsigned)r.get(16); r.get(16);
   const unsigned delta_bits = (unsigned)r.get(8), abs_bits = (unsigned)r.get(8);

@@ -232,20 +232,46 @@ int main() {
         auto blob = encode_sidechains(bb.data(), sc, 8, &st, 6, 0, true, 0.001,
                                       bbd.data());
         auto out = decode_sidechains(blob.data(), blob.size(), bbd.data());
-        std::size_t off = 0, n = 0;
-        for (std::size_t r = 0; r < nres; ++r)
-            for (std::size_t i = 0; i < kMaxSideAtoms; ++i) {
-                const std::size_t j = r * kMaxSideAtoms + i;
-                if (!sc.present[j]) continue;
-                for (int k = 0; k < 3; ++k) {
-                    ++n;
-                    if (std::lround(sc.xyz[3 * j + k] * 1000.0) !=
-                        std::lround(out.xyz[3 * j + k] * 1000.0)) ++off;
+        // Off the grid, and (stricter) not the input's own doubles.
+        auto compare = [&](const SideChains& a, const SideChains& b,
+                           std::size_t& off, std::size_t& n, std::size_t& not_bits) {
+            off = n = not_bits = 0;
+            for (std::size_t r = 0; r < nres; ++r)
+                for (std::size_t i = 0; i < kMaxSideAtoms; ++i) {
+                    const std::size_t j = r * kMaxSideAtoms + i;
+                    if (!a.present[j]) continue;
+                    for (int k = 0; k < 3; ++k) {
+                        ++n;
+                        if (std::lround(a.xyz[3 * j + k] * 1000.0) !=
+                            std::lround(b.xyz[3 * j + k] * 1000.0)) ++off;
+                        if (std::memcmp(&a.xyz[3 * j + k], &b.xyz[3 * j + k],
+                                        sizeof(double)) != 0) ++not_bits;
+                    }
                 }
-            }
-        std::snprintf(buf, sizeof buf, "%zu/%zu coords off grid, %.2f B/res",
-                      off, n, double(st.bytes) / double(nres));
-        check(off == 0, "exact on a DIFFERENT (compressed) backbone", buf);
+        };
+        std::size_t off, n, not_bits;
+        compare(sc, out, off, n, not_bits);
+        std::snprintf(buf, sizeof buf,
+                      "%zu/%zu coords off grid, %zu not bit-identical, %.2f B/res",
+                      off, n, not_bits, double(st.bytes) / double(nres));
+        check(off == 0 && not_bits == 0, "exact on a DIFFERENT (compressed) backbone", buf);
+
+        // A file's "-0.000" parses as -0.0: exact mode must keep the sign.
+        {
+            SideChains nz = sc;
+            nz.xyz[3 * (3 * kMaxSideAtoms + 0) + 1] = -0.0;
+            nz.xyz[3 * (40 * kMaxSideAtoms + 1) + 2] = -0.0;
+            auto b2 = encode_sidechains(bb.data(), nz, 8, nullptr, 6, 0, true,
+                                        0.001, bbd.data());
+            auto o2 = decode_sidechains(b2.data(), b2.size(), bbd.data());
+            compare(nz, o2, off, n, not_bits);
+            std::snprintf(buf, sizeof buf, "%zu off grid, %zu not bit-identical",
+                          off, not_bits);
+            check(off == 0 && not_bits == 0 && nz.present[3 * kMaxSideAtoms] &&
+                      nz.present[40 * kMaxSideAtoms + 1] && (blob[3] & 2) == 0 &&
+                      (b2[3] & 2) != 0,
+                  "exact keeps -0.0 coordinates", buf);
+        }
 
         // Per-residue side-chain optimisation on the compressed backbone:
         // lossy RMSD must drop substantially, and exact mode must remain 0 off-grid.
