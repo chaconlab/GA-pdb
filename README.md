@@ -180,11 +180,13 @@ ca_xyz  = gapdb.decompress(blob_ca)             # (n_res, 3)
 
 #### Continuous chains (`data/pdb_continuous100`, 100 X-ray structures, 19,249 residues)
 
-All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per residue; values in parentheses are the **max single-atom deviation** across the dataset. Single-threaded measurements (`bench/compare_foldcomp.py`, one P-core of an i9-14900KF; compress/decompress in kres/s):
+All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per residue; values in parentheses are the **max single-atom deviation** across the dataset. Single-threaded measurements (`bench/compare_foldcomp.py [dir ...]`, one P-core of an i9-14900KF; compress/decompress in kres/s):
 
 | Method | B/res | Backbone RMSD (max) | Side-chain RMSD (max) | All-atom RMSD (max) | Compress | Decompress |
 |---|---:|---:|---:|---:|---:|---:|
-| [foldcomp](https://github.com/steineggerlab/foldcomp) | 16.30 | 0.0728 Å (0.288) | 0.1691 Å (3.055) | 0.1404 Å (3.055) | 275.6 | 243.8 |
+| [foldcomp](https://github.com/steineggerlab/foldcomp) full | 16.30 | 0.0728 Å (0.288) | 0.1691 Å (3.055) | 0.1404 Å (3.055) | 275.6 | 243.8 |
+| foldcomp bb | 16.30 | 0.0728 Å (0.288) | — | — | 492† | 247† |
+| foldcomp Cα | 16.30 | 0.0736 Å (0.288) | — | — | 492† | 247† |
 | GA-pdb default (`s=10`) | 14.30 | 0.0338 Å (0.137) | 0.0527 Å (0.734) | 0.0454 Å (0.734) | 1382.3 | 1824.3 |
 | GA-pdb opt bb+sc (`s=10`) | 14.42 | **0.0205 Å** (**0.105**) | **0.0219 Å** (**0.291**) | **0.0213 Å** (**0.291**) | 165.9 | 1984.6 |
 | GA-pdb compact (`s=10, a=0`) | 12.21 | **0.0205 Å** (**0.105**) | 0.0795 Å (0.991) | 0.0611 Å (0.991) | 204.6 | 2397.8 |
@@ -202,6 +204,9 @@ All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per resi
 
 | Method | B/res | Backbone RMSD (max) | Side-chain RMSD (max) | All-atom RMSD (max) | Compress | Decompress |
 |---|---:|---:|---:|---:|---:|---:|
+| foldcomp full‡ | 16.36 | 1.3619 Å (26.522) | 1.3676 Å (26.479) | 1.3654 Å (26.522) | 262† | 229† |
+| foldcomp bb‡ | 16.36 | 1.3619 Å (26.522) | — | — | 467† | 235† |
+| foldcomp Cα‡ | 16.36 | 1.3615 Å (26.114) | — | — | 467† | 235† |
 | GA-pdb default (`s=10`) | 14.61 | 0.0363 Å (0.159) | 0.0588 Å (0.781) | 0.0502 Å (0.781) | 1374.6 | 1981.1 |
 | GA-pdb opt bb+sc (`s=10`) | 14.75 | **0.0226 Å** (**0.125**) | **0.0259 Å** (**0.590**) | **0.0245 Å** (**0.590**) | 161.5 | 1966.7 |
 | GA-pdb compact (`s=10, a=0`) | 12.47 | **0.0226 Å** (**0.125**) | 0.0848 Å (0.964) | 0.0652 Å (0.964) | 204.3 | 2388.5 |
@@ -218,7 +223,9 @@ All-atom totals include backbone, side chains, and 1 Cα B-factor/pLDDT per resi
 Notes:
 - `compact bb only` stores only the backbone (no side chains or B-factors).
 - `Cα` rows store only the Cα trace (`compress_ca`); their backbone column is the Cα RMSD. At the same bit widths, `s=30` with `opt` gives 0.0164 Å for 3.65 B/res against 0.0101 Å for 4.21 B/res at `s=10`. Across the full sweep, strides 25–35 hold the size/accuracy front from 3.3 to 4.0 B/res (e.g. `s=30` at 13/10/7 bits reaches 0.0143 Å at 3.77 B/res). `Cα exact` uses the compact widths, the smallest exact setting found; like every exact row it decodes bit-identical to the parsed input.
-- † Cα throughput was measured while the machine was fully loaded. Each figure is the median of 7 runs pinned to one P-core, scaled by the ratio of the same run's `GA-pdb default` row to that row's figure above (spread ±2%). Re-run `./build/bench_datasets` on an idle machine to replace them.
+- `foldcomp bb` / `foldcomp Cα`: foldcomp has no backbone-only or Cα-only mode. Its format stores side-chain torsions for every residue whatever the input holds: a backbone-only PDB compresses to the same bytes, and its decoder rebuilds side chains. A Cα-only PDB crashes it (segfault in `foldcomp.compress`, v1.0.0). These rows are its real files from backbone-only input (N, CA, C, O), with the error over N/CA/C and over Cα respectively, so 16.3 B/res is the least foldcomp can store for those uses.
+- ‡ foldcomp on broken chains: it encodes across a missing-residue gap as if the chain were bonded. The worst atom sits right after a gap (e.g. 11LI: gap after residue 415, worst at 416), and the distortion spreads along the chain (up to 9.4 Å even before the first gap). All 48 scored structures exceed 1 Å, against 0.29 Å at most on continuous chains, and the worst is 26.5 Å. It also drops residues in 2 of the 50 structures (12LG, 1EMA: 5 residues), which can't be scored, so its rows cover the other 48 (8,877 residues). The GA-pdb rows cover all 50.
+- † Measured while the machine was fully loaded. Each figure is the median of repeated runs pinned to one P-core (7 for GA-pdb Cα, 3 for foldcomp), scaled by the same run's reference row against that row's idle figure above: `GA-pdb default` for GA-pdb Cα, `foldcomp full` on `pdb_continuous100` (275.6 / 243.8) for every foldcomp row, the broken set included (spread ±2%). Re-run on an idle machine to replace them.
 - Multi-structure compression (`bench_datasets -j0` on the 24-core i9-14900KF) scales `opt bb+sc (s=10)` from ~166 to ~1510 kres/s on `pdb_continuous100` (~975 kres/s on `pdb_broken50`).
 
 #### GPU side-chain refinement (`src/sidechain_cuda.cu`, `bench/bench_sc_cuda.cu`)
