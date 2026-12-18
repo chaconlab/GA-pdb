@@ -162,6 +162,13 @@ int main() {
   const auto corpus = load_corpus();
   std::printf("corpus: %zu chains\n", corpus.size());
 
+  // an exact blob that lists a -0.0 coordinate is left to the host decoder (it restores the sign),
+  // so exact variants send exactly the corpus chains holding one to the host
+  int64_t n_negzero = 0;
+  for (const auto &xyz : corpus) {
+    bool nz = false; for (double v : xyz) if (v == 0.0 && std::signbit(v)) { nz = true; break; }
+    n_negzero += nz;
+  }
   struct Variant { const char *name; CodecParams p; bool host_expected; };
   std::vector<Variant> vars;
   { CodecParams p; vars.push_back({"default", p, false}); }
@@ -182,7 +189,7 @@ int main() {
         const std::string err = run(bt, mode, keep, 7u + mode, &nh, &bad);
         char what[128], det[300];
         std::snprintf(what, sizeof what, "%s, %s%s", v.name, mode == 0 ? "CA" : mode == 2 ? "N,CA,C" : mode == 3 ? "N,CA,C f64" : "N,CA,C+mean", keep ? ", keep" : "");
-        const bool host_ok = v.host_expected ? nh > 0 : nh == 0;
+        const bool host_ok = v.host_expected ? nh > 0 : nh == (v.p.exact ? n_negzero : 0);
         std::snprintf(det, sizeof det, "%s(host-decoded %lld)", err.empty() ? "" : (err + " ").c_str(), (long long)nh);
         check(err.empty() && host_ok, what, det);
       }
